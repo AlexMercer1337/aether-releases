@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { describeRelease, verifyFiles, renderUpdate, compareVersions, parseVersion, publicDownload, fetchReleaseMetadata, loadVerifiedRelease, syncSite } from './sync-site-release.mjs';
+import { createHistory } from './release-history.mjs';
+const historyApi = createHistory({ releaseRepo: 'AlexMercer1337/aether-releases', describeRelease, compareVersions, parseVersion });
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 function fixture(version = '0.1.0-beta.19') {
@@ -165,5 +167,111 @@ test('failed verification and a dry run never write to GitHub', async () => {
   await assert.rejects(syncSite({ tag: f.release.tag_name, token: 'synthetic-test-token', getRelease: async () => { throw Error('checksum mismatch'); }, requestSite: mock.requestSite }));
   assert.equal(mock.calls.length, 0);
   await syncSite({ tag: f.release.tag_name, dryRun: true, getRelease: async () => data, requestSite: mock.requestSite });
+  assert.ok(mock.calls.every(call => call.method === 'GET'));
+});
+
+const historyTemplate = '<section id="release-history"><p id="history-updated">Saved</p><!-- release-history:start --><p>Saved entries</p><!-- release-history:end --></section>';
+const historyBlock = page => page.match(/<section id="release-history">[\s\S]*?<\/section>/)[0];
+function snapshotFor(version, checkedAt = '2026-12-05T12:00:00Z') {
+  return historyApi.selectHistory([{ ...fixture(version).release, body: '# Aether\n\nНовый режим занятия\n\n- Прогресс и заметки' }], checkedAt);
+}
+function historySite({ version = '0.1.0-beta.17', concurrentChange = false } = {}) {
+  const f = fixture(version), data = verifyFiles(f.info, f.files);
+  const rendered = renderUpdate(html, readme, data, null, '2026-12-04T12:00:00Z').files;
+  rendered[0].content += historyApi.renderHistory(historyTemplate, snapshotFor(version));
+  const files = new Map(rendered.map(file => [file.path, file.content]));
+  const calls = [];
+  const blob = text => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest('hex');
+  const entries = () => [...files].map(([path, content]) => ({ path, mode: '100644', type: 'blob', sha: blob(content) }));
+  return { files, calls, requestSite: async (path, token, body, method = 'GET') => {
+    calls.push({ path, body, method });
+    if (path === 'git/ref/heads/main') return { object: { sha: 'original-head' } };
+    if (path === 'git/commits/original-head') return { tree: { sha: 'original-tree' } };
+    if (path === 'git/trees/original-tree') return { tree: entries() };
+    if (path.startsWith('git/blobs/')) {
+      const entry = entries().find(file => path === `git/blobs/${file.sha}`);
+      assert.ok(entry);
+      return { encoding: 'base64', content: Buffer.from(files.get(entry.path)).toString('base64') };
+    }
+    if (path === 'git/trees' && method === 'POST') return { sha: body.tree.every(file => !('content' in file)) ? 'original-tree' : 'new-tree' };
+    if (path === 'git/commits' && method === 'POST') return { sha: 'new-head' };
+    if (path === 'git/refs/heads/main' && method === 'PATCH') {
+      if (concurrentChange) throw Error('HTTP 422: non-fast-forward');
+      return {};
+    }
+    throw Error('Unexpected API call');
+  } };
+}
+const dataFor = version => { const f = fixture(version); return verifyFiles(f.info, f.files); };
+
+test('one atomic commit updates verified download and history while preserving the page', async () => {
+  const mock = historySite(), release = dataFor('0.1.0-beta.19');
+  const result = await syncSite({ tag: release.tag, token: 'synthetic', requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => snapshotFor(release.version) });
+  assert.equal(result.history, 'updated');
+  const writes = mock.calls.filter(call => call.method !== 'GET');
+  assert.deepEqual(writes.map(call => call.path), ['git/trees', 'git/commits', 'git/refs/heads/main']);
+  assert.equal(writes[0].body.base_tree, 'original-tree');
+  assert.equal(writes[2].body.force, false);
+  assert.deepEqual(writes[0].body.tree.map(file => file.path), ['index.html', 'README.md', 'release.json']);
+  const updated = writes[0].body.tree[0].content;
+  assert.match(updated, /data-version="0\.1\.0-beta\.19"/);
+  assert.match(historyBlock(updated), /0\.1\.0-beta\.19/);
+  assert.match(updated, /study-plan\.jpg/);
+  assert.match(updated, /t\.me\/aether_app_hub\?direct/);
+});
+
+test('API failure retains exact history and date while verified download still updates', async () => {
+  const mock = historySite(), release = dataFor('0.1.0-beta.19');
+  const saved = historyBlock(mock.files.get('index.html'));
+  const result = await syncSite({ tag: release.tag, dryRun: true, requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => { throw Error('HTTP 429'); } });
+  assert.equal(result.history, 'retained');
+  assert.equal(historyBlock(result.files[0].content), saved);
+  assert.match(result.files[0].content, /data-version="0\.1\.0-beta\.19"/);
+  assert.ok(mock.calls.every(call => call.method === 'GET'));
+});
+
+test('same release and unchanged history are idempotent even the next day', async () => {
+  const mock = historySite({ version: '0.1.0-beta.19' }), release = dataFor('0.1.0-beta.19');
+  const result = await syncSite({ tag: release.tag, token: 'synthetic', verifyWrite: true, requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => snapshotFor(release.version, '2026-12-06T12:00:00Z') });
+  assert.equal(result.history, 'unchanged');
+  assert.deepEqual(result.changed, []);
+  assert.equal(result.writeVerified, true);
+  assert.deepEqual(mock.calls.filter(call => call.method !== 'GET').map(call => call.path), ['git/trees']);
+});
+
+test('history can refresh for the current release without touching its download metadata', async () => {
+  const mock = historySite({ version: '0.1.0-beta.19' }), release = dataFor('0.1.0-beta.19');
+  const snapshot = snapshotFor(release.version);
+  snapshot.releases[0].summary = 'Уточнённые примечания';
+  const result = await syncSite({ tag: release.tag, token: 'synthetic', requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => snapshot });
+  assert.equal(result.history, 'updated');
+  assert.deepEqual(result.changed, ['index.html']);
+});
+
+test('a late release list is retried and must contain the verified version', async () => {
+  const mock = historySite(), release = dataFor('0.1.0-beta.19'); let calls = 0, waits = 0;
+  const result = await syncSite({ tag: release.tag, dryRun: true, retries: 1, pause: async ms => { assert.equal(ms, 20000); waits++; }, requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => snapshotFor(++calls === 1 ? '0.1.0-beta.17' : release.version) });
+  assert.equal(result.history, 'updated'); assert.equal(calls, 2); assert.equal(waits, 1);
+});
+
+test('incomplete or invalid history falls back without replacing saved entries', async () => {
+  for (const getHistory of [async () => snapshotFor('0.1.0-beta.17'), async () => ({ releases: [] }), async () => ({ releases: [{ version: '0.1.0-beta.19' }] })]) {
+    const mock = historySite(), release = dataFor('0.1.0-beta.19');
+    const result = await syncSite({ tag: release.tag, dryRun: true, requestSite: mock.requestSite, getRelease: async () => release, getHistory });
+    assert.equal(result.history, 'retained');
+    assert.equal(historyBlock(result.files[0].content), historyBlock(mock.files.get('index.html')));
+  }
+});
+
+test('a concurrent website edit prevents publishing either download or history', async () => {
+  const mock = historySite({ concurrentChange: true }), release = dataFor('0.1.0-beta.19');
+  await assert.rejects(syncSite({ tag: release.tag, token: 'synthetic', requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => snapshotFor(release.version) }), /422/);
+  assert.equal(mock.calls.at(-1).body.force, false);
+});
+
+test('older events cannot roll back download or history and never request the list', async () => {
+  const mock = historySite({ version: '0.1.0-beta.20' }), release = dataFor('0.1.0-beta.19');
+  const result = await syncSite({ tag: release.tag, token: 'synthetic', requestSite: mock.requestSite, getRelease: async () => release, getHistory: async () => { throw Error('Must not request history'); } });
+  assert.equal(result.skipped, 'older-release');
   assert.ok(mock.calls.every(call => call.method === 'GET'));
 });

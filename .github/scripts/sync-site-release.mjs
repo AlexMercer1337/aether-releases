@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createHistory } from './release-history.mjs';
 
 export const RELEASE_REPO = 'AlexMercer1337/aether-releases';
 export const SITE_REPO = 'AlexMercer1337/aether-site';
@@ -193,7 +194,8 @@ async function siteApi(path, token, body, method = 'GET', optional = false) {
   assert.ok(response.ok, `Site API ${method} ${path}: HTTP ${response.status}`);
   return JSON.parse((await responseBytes(response, 2097152)).toString('utf8'));
 }
-export async function syncSite({ tag, token, releaseReadToken, dryRun = false, verifyWrite = false, output = null, retries = 0, getRelease = loadVerifiedRelease, requestSite = siteApi }) {
+const history = createHistory({ releaseRepo: RELEASE_REPO, describeRelease, compareVersions, parseVersion });
+export async function syncSite({ tag, token, releaseReadToken, dryRun = false, verifyWrite = false, output = null, retries = 0, getRelease = loadVerifiedRelease, requestSite = siteApi, getHistory = history.fetchHistory, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   assert.ok(dryRun || token, 'Add the AETHER_SITE_TOKEN Actions secret to aether-releases');
   const release = await getRelease(tag, { retries, releaseReadToken });
   const ref = await requestSite('git/ref/heads/main', token);
@@ -212,6 +214,25 @@ export async function syncSite({ tag, token, releaseReadToken, dryRun = false, v
   const previousText = await read('release.json', true);
   const result = renderUpdate(oldHtml, oldReadme, release, previousText ? JSON.parse(previousText) : null);
   if (result.skipped) return { skipped: result.skipped, files: [] };
+  let historyStatus = 'not-present';
+  if (oldHtml.includes('<!-- release-history:start -->')) {
+    historyStatus = 'retained';
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const snapshot = await getHistory();
+        assert.ok(snapshot.releases.some(entry => entry.version === release.version), 'History does not include the verified release yet');
+        const index = result.files.find(file => file.path === 'index.html');
+        const refreshed = history.refreshHistory(index.content, snapshot);
+        index.content = refreshed.html;
+        historyStatus = refreshed.status;
+        break;
+      } catch {
+        // Keep the published HTML history and date on API/template failure.
+        // Never block a verified installer update or print remote error content.
+        if (attempt < retries) await pause(20000);
+      }
+    }
+  }
   const changed = result.files.filter(file => {
     const entry = tree.tree.find(item => item.path === file.path);
     const data = Buffer.from(file.content);
@@ -221,7 +242,7 @@ export async function syncSite({ tag, token, releaseReadToken, dryRun = false, v
     await mkdir(output, { recursive: true });
     for (const file of result.files) await writeFile(resolve(output, file.path), file.content);
   }
-  if (dryRun) return { version: release.version, dryRun, changed: changed.map(file => file.path), files: result.files };
+  if (dryRun) return { version: release.version, dryRun, history: historyStatus, changed: changed.map(file => file.path), files: result.files };
   if (changed.length === 0) {
     if (verifyWrite) {
       // An identical tree exercises Contents: write without a commit or Pages deployment.
@@ -229,12 +250,12 @@ export async function syncSite({ tag, token, releaseReadToken, dryRun = false, v
       const probe = await requestSite('git/trees', token, { base_tree: commit.tree.sha, tree: [{ path, mode, type, sha }] }, 'POST');
       assert.equal(probe.sha, commit.tree.sha, 'Write check returned a different tree');
     }
-    return { version: release.version, dryRun, changed: [], writeVerified: verifyWrite };
+    return { version: release.version, dryRun, history: historyStatus, changed: [], writeVerified: verifyWrite };
   }
   const newTree = await requestSite('git/trees', token, { base_tree: commit.tree.sha, tree: changed.map(file => ({ ...file, mode: '100644', type: 'blob' })) }, 'POST');
-  const newCommit = await requestSite('git/commits', token, { message: `Update website download to ${release.version}`, tree: newTree.sha, parents: [head] }, 'POST');
+  const newCommit = await requestSite('git/commits', token, { message: `Update website release and history for ${release.version}`, tree: newTree.sha, parents: [head] }, 'POST');
   await requestSite('git/refs/heads/main', token, { sha: newCommit.sha, force: false }, 'PATCH');
-  return { version: release.version, commit: newCommit.sha, changed: changed.map(file => file.path) };
+  return { version: release.version, history: historyStatus, commit: newCommit.sha, changed: changed.map(file => file.path) };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
@@ -243,7 +264,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       releaseReadToken: process.env.AETHER_RELEASE_READ_TOKEN, verifyWrite: process.env.GITHUB_EVENT_NAME === 'workflow_dispatch',
       dryRun: process.argv.includes('--dry-run'), retries: process.env.GITHUB_ACTIONS === 'true' ? 4 : 0,
       output: outputIndex >= 0 ? process.argv[outputIndex + 1] : null });
-    console.log(JSON.stringify({ version: result.version, skipped: result.skipped, dryRun: result.dryRun, changed: result.changed, writeVerified: result.writeVerified, commit: result.commit }));
+    console.log(JSON.stringify({ version: result.version, skipped: result.skipped, dryRun: result.dryRun, history: result.history, changed: result.changed, writeVerified: result.writeVerified, commit: result.commit }));
   } catch (error) {
     console.error(`Site synchronization stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     process.exitCode = 1;
