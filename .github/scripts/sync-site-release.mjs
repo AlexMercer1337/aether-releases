@@ -212,18 +212,22 @@ export async function syncSite({ tag, token, releaseReadToken, dryRun = false, v
   }
   const oldHtml = await read('index.html'), oldReadme = await read('README.md');
   const previousText = await read('release.json', true);
-  const result = renderUpdate(oldHtml, oldReadme, release, previousText ? JSON.parse(previousText) : null);
+  const releasePage = await read('releases.html', true);
+  const previous = previousText ? JSON.parse(previousText) : null;
+  const result = releasePage && oldHtml.includes('data-page="home"')
+    ? (await import('./render-pages-update.mjs')).renderPagesUpdate({ 'index.html': oldHtml, 'releases.html': releasePage, 'access.html': await read('access.html'), 'README.md': oldReadme }, release, previous)
+    : renderUpdate(oldHtml, oldReadme, release, previous);
   if (result.skipped) return { skipped: result.skipped, files: [] };
   let historyStatus = 'not-present';
-  if (oldHtml.includes('<!-- release-history:start -->')) {
+  const historyPage = result.files.find(file => file.path === 'releases.html') || result.files.find(file => file.path === 'index.html');
+  if (historyPage.content.includes('<!-- release-history:start -->')) {
     historyStatus = 'retained';
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const snapshot = await getHistory();
         assert.ok(snapshot.releases.some(entry => entry.version === release.version), 'History does not include the verified release yet');
-        const index = result.files.find(file => file.path === 'index.html');
-        const refreshed = history.refreshHistory(index.content, snapshot);
-        index.content = refreshed.html;
+        const refreshed = history.refreshHistory(historyPage.content, snapshot);
+        historyPage.content = refreshed.html;
         historyStatus = refreshed.status;
         break;
       } catch {
