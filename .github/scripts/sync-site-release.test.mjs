@@ -2,11 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { describeRelease, verifyFiles, renderUpdate, compareVersions, parseVersion, publicDownload, fetchReleaseMetadata, loadVerifiedRelease, syncSite } from './sync-site-release.mjs';
 import { createHistory } from './release-history.mjs';
 const historyApi = createHistory({ releaseRepo: 'AlexMercer1337/aether-releases', describeRelease, compareVersions, parseVersion });
 
 const digest = data => createHash('sha256').update(data).digest('hex');
+function runCliFixture(corrupt=false){
+  const env={...process.env,AETHER_RELEASE_TAG:'v0.1.0-beta.34',AETHER_CLI_TEST_CORRUPT:corrupt?'1':'0'};
+  delete env.AETHER_SITE_TOKEN;delete env.AETHER_RELEASE_READ_TOKEN;delete env.GITHUB_ACTIONS;delete env.GITHUB_EVENT_NAME;
+  return spawnSync(process.execPath,['--import',new URL('./fixtures/cli-preload.mjs',import.meta.url).href,fileURLToPath(new URL('./sync-site-release.mjs',import.meta.url)),'--dry-run'],{env,encoding:'utf8',timeout:15000});
+}
+test('CLI completes the real multi-page entry point without an unsettled import',()=>{
+  const child=runCliFixture();assert.ifError(child.error);assert.equal(child.status,0,child.stderr);
+  const result=JSON.parse(child.stdout);assert.equal(result.version,'0.1.0-beta.34');assert.equal(result.dryRun,true);assert.equal(result.history,'updated');
+  for(const path of ['releases.html','access.html','README.md','release.json'])assert.ok(result.changed.includes(path),path);
+  assert.doesNotMatch(child.stderr,/unsettled|top-level await/i);
+});
+test('CLI rejects a corrupt installer before it can update the website',()=>{
+  const child=runCliFixture(true);assert.ifError(child.error);assert.equal(child.status,1);assert.match(child.stderr,/Site synchronization stopped:/);assert.equal(child.stdout,'');
+});
 function fixture(version = '0.1.0-beta.19') {
   const tag = `v${version}`, name = `Aether_${version}_x64-setup.exe`;
   const base = `https://github.com/AlexMercer1337/aether-releases/releases/download/${tag}/`;

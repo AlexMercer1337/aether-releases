@@ -261,7 +261,7 @@ export async function syncSite({ tag, token, releaseReadToken, dryRun = false, v
   await requestSite('git/refs/heads/main', token, { sha: newCommit.sha, force: false }, 'PATCH');
   return { version: release.version, history: historyStatus, commit: newCommit.sha, changed: changed.map(file => file.path) };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+async function runCli() {
   try {
     const outputIndex = process.argv.indexOf('--output');
     const result = await syncSite({ tag: process.env.AETHER_RELEASE_TAG, token: process.env.AETHER_SITE_TOKEN,
@@ -273,4 +273,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.error(`Site synchronization stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     process.exitCode = 1;
   }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  // Finish module evaluation before the page adapter imports these exports.
+  // Awaiting runCli here deadlocks its dynamic import of render-pages-update.
+  void runCli();
 }
